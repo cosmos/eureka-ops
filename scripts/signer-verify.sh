@@ -42,6 +42,7 @@ sel_name() {
     0x01d5062a) echo "TimelockController.schedule";; 0x4f1ef286) echo "upgradeToAndCall";;
     0x5f516889) echo "addIBCApp";; 0xac9650d8) echo "multicall";;
     0xcce0b265) echo "migrateClient";; 0x25c471a0) echo "grantRole";;
+    0xb7d2b162) echo "revokeRole";; 0x08d6122d) echo "setTargetFunctionRole";;
     0xaaa2c343) echo "upgradeEscrowTo";; 0x06ab20bc) echo "upgradeIBCERC20To";;
     "0x"|"") echo "(no calldata)";; *) echo "(unknown selector $1)";;
   esac
@@ -50,6 +51,26 @@ sel_name() {
 REJECTS=(); WARNS=()
 rej()  { REJECTS=( ${REJECTS[@]+"${REJECTS[@]}"} "$1" ); }
 warn() { WARNS=( ${WARNS[@]+"${WARNS[@]}"} "$1" ); }
+
+# --- AccessManager.multicall(bytes[]): list every sub-call so a signer sees each grant/revoke -------------
+decode_multicall() {
+  local list i=0 c csel f
+  list="$(cast decode-calldata 'multicall(bytes[])' "$1" 2>/dev/null | sed -n '1p' | tr -d '[] ' | tr ',' '\n')"
+  [ -n "$list" ] || { echo "    multicall: COULD NOT DECODE"; rej "multicall payload did not decode"; return; }
+  for c in $list; do
+    i=$((i+1)); csel="0x$(printf '%s' "${c#0x}" | cut -c1-8)"
+    case "$(lc "$csel")" in
+      0x25c471a0) f="$(cast decode-calldata 'grantRole(uint64,address,uint32)' "$c" 2>/dev/null | tr '\n' ' ')"
+                  echo "    multicall $i:    grantRole(role, account, executionDelay) = $f"
+                  # ADMIN_ROLE (0) is never granted through an ops multicall.
+                  [ "${f%% *}" = 0 ] && rej "multicall sub-call $i grants ADMIN_ROLE (0)";;
+      0xb7d2b162) f="$(cast decode-calldata 'revokeRole(uint64,address)' "$c" 2>/dev/null | tr '\n' ' ')"
+                  echo "    multicall $i:    revokeRole(role, account) = $f";;
+      *)          echo "    multicall $i:    $(sel_name "$csel")  ($csel)";;
+    esac
+  done
+  echo "    ($i sub-call(s); roles: RELAYER=1 PAUSER=2 UNPAUSER=3 RATE_LIMITER=5 — confirm count and each account)"
+}
 
 # --- one level deeper: decode the timelock op a schedule/execute carries, and enumerate a MultiSend ------
 decode_inner() {
@@ -73,7 +94,7 @@ decode_inner() {
         0xaaa2c343) local ne; ne="$(cast decode-calldata 'upgradeEscrowTo(address)' "$inner" 2>/dev/null | sed -n '1p')"; echo "    new impl:       ${ne:-?}  (escrow beacon)";;
         0x06ab20bc) local nb; nb="$(cast decode-calldata 'upgradeIBCERC20To(address)' "$inner" 2>/dev/null | sed -n '1p')"; echo "    new impl:       ${nb:-?}  (ibcerc20 beacon)";;
         0x25c471a0) local rid; rid="$(cast decode-calldata 'grantRole(uint64,address,uint32)' "$inner" 2>/dev/null | sed -n '1p')"; echo "    grants role:    ${rid:-?}  (RATE_LIMITER is 5)"; if [ "${rid:-x}" = 0 ]; then rej "scheduled grantRole targets ADMIN_ROLE (0) — NOT part of this upgrade"; fi;;
-        0xac9650d8) echo "    (multicall — rate-limiter grant: role 5 + escrow; bound by the safeTxHash)";;
+        0xac9650d8) decode_multicall "$inner";;
       esac
       ;;
     0x8d80ff0a)              # multiSend(bytes): enumerate each packed sub-call

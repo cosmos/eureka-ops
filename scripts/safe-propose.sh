@@ -9,7 +9,8 @@ set -euo pipefail
 # you confirm in those recipes is the value signed here.
 #
 # Usage: scripts/safe-propose.sh --to <addr> --data <0xhex> [--nonce <n>] [--operation 0|1] [--origin <label>]
-#                                [--safe <addr>] [--ledger] [--mnemonic-index <n>] [--hd-path <path>] [--dry-run]
+#                                [--safe <addr>] [--ledger] [--mnemonic-index <n>] [--hd-path <path>]
+#                                [--account <keystore>] [--from <addr>] [--dry-run]
 # --safe overrides the proposing Safe (default: .safe in deployments/<env>/<chain>.json, the governance Safe);
 # pass it to propose to a different Safe such as the 2-of-5 customizer Safe.
 # If --nonce is omitted it is auto-queried as max(on-chain nonce, highest already-queued nonce + 1) from the
@@ -20,10 +21,14 @@ set -euo pipefail
 # hash ("sign_hash not supported"), so it is handed the Safe EIP-712 typed data and derives the same
 # safeTxHash on-device (enable blind signing / EIP-712 on the Ethereum app); the script then re-checks the
 # device signature recovers to the printed safeTxHash before posting. --ledger takes precedence over PRIVATE_KEY.
+# A foundry keystore (--account / ETH_KEYSTORE_ACCOUNT, see `cast wallet list`) signs the hash like PRIVATE_KEY
+# without exposing the key in the environment; cast prompts for its password. Precedence: ledger, keystore, key.
 # Env (used when the flag is omitted):
 #   EUREKA_ENVIRONMENT, EUREKA_CHAIN   -> deployments/<env>/<chain>.json (.safe is the proposer Safe)
 #   PRIVATE_KEY                        -> the proposing owner's key (signs the safeTxHash)
 #   LEDGER=1                           -> sign with a Ledger instead of PRIVATE_KEY (same as --ledger)
+#   ETH_KEYSTORE_ACCOUNT               -> foundry keystore account name to sign with (same as --account)
+#   ETH_FROM                           -> the keystore account's address (same as --from); saves one password prompt
 #   MNEMONIC_INDEX                     -> Ledger account index, m/44'/60'/0'/0/<index> (default 0; --mnemonic-index)
 #   MNEMONIC_DERIVATION_PATH           -> full Ledger derivation path override (--hd-path; for Ledger Live paths)
 #   ETH_RPC                            -> used to verify the signer is an owner and show the on-chain nonce
@@ -50,6 +55,8 @@ use_ledger=0
 [ -n "${LEDGER:-}" ] && [ "${LEDGER}" != 0 ] && use_ledger=1
 mnemonic_index="${MNEMONIC_INDEX:-0}"
 hd_path="${MNEMONIC_DERIVATION_PATH:-}"
+account="${ETH_KEYSTORE_ACCOUNT:-}"
+from="${ETH_FROM:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -64,8 +71,10 @@ while [ "$#" -gt 0 ]; do
     --ledger) use_ledger=1; shift ;;
     --mnemonic-index) mnemonic_index="${2:?--mnemonic-index needs a value}"; shift 2 ;;
     --hd-path) hd_path="${2:?--hd-path needs a derivation path}"; shift 2 ;;
+    --from) from="${2:?--from needs an address}"; shift 2 ;;
+    --account) account="${2:?--account needs a keystore account name}"; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
-    -h | --help) sed -n '4,29p' "$0"; exit 0 ;;
+    -h | --help) sed -n '4,34p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -141,11 +150,21 @@ hw_args=()
 if [ "$use_ledger" = 1 ]; then
   hw_args=(--ledger --mnemonic-index "$mnemonic_index")
   [ -n "$hd_path" ] && hw_args+=(--mnemonic-derivation-path "$hd_path")
+elif [ -n "$account" ]; then
+  # cast prompts for the keystore password itself (once for the address, once to sign). Passing it through a
+  # password file is avoided on purpose: cast does not read every password back from a file unchanged.
+  hw_args=(--account "$account")
 else
-  [ -n "${PRIVATE_KEY:-}" ] || { echo "no signer: set PRIVATE_KEY, or pass --ledger (LEDGER=1) for a hardware wallet" >&2; exit 1; }
+  [ -n "${PRIVATE_KEY:-}" ] || { echo "no signer: set PRIVATE_KEY, pass --account <keystore>, or pass --ledger (LEDGER=1) for a hardware wallet" >&2; exit 1; }
   hw_args=(--private-key "$PRIVATE_KEY")
 fi
-sender="$(cast wallet address "${hw_args[@]}")"
+# With a keystore, cast asks for the password on every call. Given --from, skip the address lookup (one prompt
+# instead of two); the signature is checked against that address after signing.
+if [ -n "$account" ] && [ "$use_ledger" != 1 ] && [ -n "$from" ]; then
+  sender="$from"
+else
+  sender="$(cast wallet address "${hw_args[@]}")"
+fi
 
 if [ "$use_ledger" = 1 ]; then
   # A Ledger cannot sign a raw hash (foundry: "operation `sign_hash` is not supported by the signer"); it signs
@@ -179,6 +198,10 @@ JSON
   fi
 else
   signature="$(cast wallet sign "${hw_args[@]}" --no-hash "$safe_tx_hash")"
+  if ! cast wallet verify --no-hash --address "$sender" "$safe_tx_hash" "$signature" >/dev/null 2>&1; then
+    echo "signature does not recover to $sender (is --from the address of this signer?); refusing to post." >&2
+    exit 1
+  fi
 fi
 
 # Confirm the signer is allowed to propose, and surface the on-chain nonce. The service accepts a proposal
